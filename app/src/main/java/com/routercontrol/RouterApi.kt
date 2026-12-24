@@ -7,6 +7,13 @@ import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSession
+import javax.net.ssl.X509TrustManager
 import java.util.concurrent.TimeUnit
 
 data class RouterDevice(
@@ -34,7 +41,17 @@ class RouterApi(hostInput: String) {
     private val baseUrl = "https://$host"
 
     private val cookieJar = RouterCookieJar()
+    private val pinnedTrustManager = RouterCertificateTrustManager()
+    private val sslContext = SSLContext.getInstance("TLS").apply {
+        init(null, arrayOf(pinnedTrustManager), java.security.SecureRandom())
+    }
+    private val pinnedHostnameVerifier = HostnameVerifier { requestedHost, session ->
+        requestedHost == RouterCertificateTrustManager.PINNED_HOST &&
+            RouterCertificateTrustManager.sessionMatchesPinnedCertificate(session)
+    }
     private val client = OkHttpClient.Builder()
+        .sslSocketFactory(sslContext.socketFactory, pinnedTrustManager)
+        .hostnameVerifier(pinnedHostnameVerifier)
         .cookieJar(cookieJar)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
@@ -125,6 +142,53 @@ class RouterApi(hostInput: String) {
         val builder = Request.Builder().url(url)
         if (method == "GET") builder.get()
         return builder.build()
+    }
+}
+
+/**
+ * Trust only the exact Huawei ONT certificate exported from this router.
+ * This is intentionally restricted to 192.168.100.1; it is not a global
+ * "trust all certificates" bypass.
+ */
+private class RouterCertificateTrustManager : X509TrustManager {
+    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+        throw CertificateException("Client certificates are not accepted")
+    }
+
+    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+        val leaf = chain?.firstOrNull()
+            ?: throw CertificateException("Router certificate is missing")
+        try {
+            leaf.checkValidity()
+        } catch (e: Exception) {
+            throw CertificateException("Router certificate is expired or not yet valid", e)
+        }
+        if (!matchesPinnedCertificate(leaf)) {
+            throw CertificateException("Router certificate does not match the pinned Huawei certificate")
+        }
+    }
+
+    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+
+    companion object {
+        const val PINNED_HOST = "192.168.100.1"
+        private const val PINNED_SHA256 = "c0cfc699c7742849483cd430f7480d7b46c3cb2ec75b83d091b3c120d3852db9"
+
+        private fun matchesPinnedCertificate(certificate: X509Certificate): Boolean {
+            val digest = MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+            val actual = digest.joinToString("") { "%02x".format(it) }
+            return actual.equals(PINNED_SHA256, ignoreCase = true)
+        }
+
+        fun sessionMatchesPinnedCertificate(session: SSLSession): Boolean {
+            return try {
+                val certificate = session.peerCertificates.firstOrNull() as? X509Certificate
+                    ?: return false
+                matchesPinnedCertificate(certificate)
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 }
 
