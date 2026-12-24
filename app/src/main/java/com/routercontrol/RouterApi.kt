@@ -157,8 +157,8 @@ private object RouterDeviceParser {
         while (true) {
             val match = marker.find(source, searchFrom) ?: break
             val parsed = readArguments(source, match.range.last + 1)
-            if (parsed != null && parsed.size >= 9) {
-                val fields = parsed.take(9)
+            if (parsed != null && parsed.first.size >= 9) {
+                val fields = parsed.first.take(9)
                 val sourceType = fields[7]
                 val bridge = sourceType != "Static" && sourceType != "DHCP"
                 result += RouterDevice(
