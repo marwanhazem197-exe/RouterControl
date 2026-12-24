@@ -143,7 +143,7 @@ class RouterApi(hostInput: String) {
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val cookieInfo = cookieJar.diagnosticFor(protectedRequest.url)
-                    throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}). الكوكيز المرسلة: ${cookieInfo.sent}. الكوكيز المستلمة سابقًا: ${cookieJar.receivedNames()}.")
+                    throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}). المرسلة: ${cookieInfo.sent}. المحفوظة حاليًا: ${cookieJar.storedNames()}. المستلمة خلال الجلسة: ${cookieJar.receivedNames()}.")
                 }
                 val hasDeviceData =
                     Regex("new\\s+DHCPInfo\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(body) ||
@@ -181,7 +181,7 @@ class RouterApi(hostInput: String) {
         val responseText = client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 val cookieInfo = cookieJar.diagnosticFor(request.url)
-                throw IOException("تعذر قراءة الأجهزة. HTTP ${response.code}. الكوكيز المرسلة: ${cookieInfo.sent}. الكوكيز المستلمة: ${cookieJar.receivedNames()}.")
+                throw IOException("تعذر قراءة الأجهزة. HTTP ${response.code}. المرسلة: ${cookieInfo.sent}. المحفوظة حاليًا: ${cookieJar.storedNames()}. المستلمة خلال الجلسة: ${cookieJar.receivedNames()}.")
             }
             response.body?.string().orEmpty()
         }
@@ -250,11 +250,11 @@ private class RouterCookieJar : CookieJar {
     private val cookies = mutableListOf<Cookie>()
     private var lastSentUrl: String? = null
     private var lastSentNames: List<String> = emptyList()
-    private var lastReceivedNames: List<String> = emptyList()
+    private val receivedNames = linkedSetOf<String>()
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, newCookies: List<Cookie>) {
-        lastReceivedNames = newCookies.map { it.name }.distinct().sorted()
+        receivedNames.addAll(newCookies.map { it.name })
         cookies.removeAll { old -> newCookies.any { it.name == old.name && it.domain == old.domain && it.path == old.path } }
         cookies.addAll(newCookies)
     }
@@ -278,7 +278,14 @@ private class RouterCookieJar : CookieJar {
 
     @Synchronized
     fun receivedNames(): String =
-        if (lastReceivedNames.isEmpty()) "لا يوجد" else lastReceivedNames.joinToString(", ")
+        if (receivedNames.isEmpty()) "لا يوجد" else receivedNames.sorted().joinToString(", ")
+
+    @Synchronized
+    fun storedNames(): String {
+        cookies.removeAll { it.expiresAt < System.currentTimeMillis() }
+        val names = cookies.map { it.name }.distinct().sorted()
+        return if (names.isEmpty()) "لا يوجد" else names.joinToString(", ")
+    }
 
     @Synchronized
     fun hasCookie(name: String): Boolean =
