@@ -147,10 +147,9 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                             status = "جاري إنشاء جلسة وتسجيل الدخول..."
                             try {
                                 val client = RouterApi(routerIp)
-                                withContext(Dispatchers.IO) { client.login(username, password) }
+                                devices = withContext(Dispatchers.IO) { client.login(username, password) }
                                 api = client
                                 loggedIn = true
-                                devices = withContext(Dispatchers.IO) { client.fetchDevices() }
                                 status = "تم جلب ${devices.size} جهاز."
                                 password = ""
                             } catch (error: Exception) {

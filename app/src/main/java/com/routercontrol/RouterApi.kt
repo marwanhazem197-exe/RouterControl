@@ -46,14 +46,17 @@ class RouterApi(hostInput: String) {
 
     @Synchronized
     private fun recordResponse(step: String, response: okhttp3.Response) {
-        val rawCookieNames = response.headers.values("Set-Cookie").mapNotNull { header ->
-            header.substringBefore(';').substringBefore('=').trim().takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) }
-        }.distinct().sorted()
-        val parsedCookieNames = response.headers.values("Set-Cookie").mapNotNull { header ->
-            Cookie.parse(response.request.url, header)?.name
-        }.distinct().sorted()
+        val hops = generateSequence(response) { it.priorResponse }.toList().asReversed()
+        val trace = hops.joinToString(" → ") { hop ->
+            val headers = hop.headers.values("Set-Cookie")
+            val rawNames = headers.mapNotNull { header ->
+                header.substringBefore(';').substringBefore('=').trim().takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) }
+            }.distinct().sorted()
+            val parsedNames = headers.mapNotNull { Cookie.parse(hop.request.url, it)?.name }.distinct().sorted()
+            "${hop.request.method} HTTP ${hop.code}; Set-Cookie=${rawNames.joinToString(",").ifBlank { "لا يوجد" }}; parsed=${parsedNames.joinToString(",").ifBlank { "لا يوجد" }}"
+        }
         responseDiagnostics.removeAll { it.startsWith("$step:") }
-        responseDiagnostics.add("$step: HTTP ${response.code}; Set-Cookie headers=${if (rawCookieNames.isEmpty()) "لا يوجد" else rawCookieNames.joinToString(",")}; parsed=${if (parsedCookieNames.isEmpty()) "لا يوجد" else parsedCookieNames.joinToString(",")}")
+        responseDiagnostics.add("$step: $trace")
     }
 
     @Synchronized
@@ -76,7 +79,7 @@ class RouterApi(hostInput: String) {
         .followRedirects(true)
         .build()
 
-    suspend fun login(username: String, password: String): String {
+    suspend fun login(username: String, password: String): List<RouterDevice> {
         require(host.isNotBlank()) { "اكتب عنوان الراوتر بشكل صحيح." }
         require(username.isNotBlank() && password.isNotEmpty()) { "اكتب اسم المستخدم وكلمة المرور." }
 
@@ -138,15 +141,10 @@ class RouterApi(hostInput: String) {
             throw IOException("الراوتر رفض تسجيل الدخول. راجع اسم المستخدم وكلمة المرور.")
         }
 
-        // Some Huawei firmware versions do not expose the session cookie in a
-        // predictable way. Verify the session by requesting a page that requires
-        // authentication instead of treating one cookie name as the only proof.
-        verifyAuthenticatedSession()
-
-        return "تم تسجيل الدخول بنجاح."
+        return fetchDevices()
     }
 
-    private fun verifyAuthenticatedSession() {
+    suspend fun fetchDevices(): List<RouterDevice> {
         val protectedRequest = Request.Builder()
             .url("$baseUrl/html/bbsp/common/GetLanUserDhcpInfo.asp")
             .post(FormBody.Builder().build())
@@ -158,60 +156,31 @@ class RouterApi(hostInput: String) {
             .header("Pragma", "no-cache")
             .build()
 
-        try {
-            client.newCall(protectedRequest).execute().use { response ->
-                recordResponse("PROTECTED", response)
-                val contentType = response.header("Content-Type").orEmpty()
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val cookieInfo = cookieJar.diagnosticFor(protectedRequest.url)
-                    throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}). المرسلة: ${cookieInfo.sent}. المحفوظة: ${cookieJar.storedNames()}. المستلمة: ${cookieJar.receivedNames()}. تفاصيل المراحل: ${responseTrace()}.")
-                }
-                val hasDeviceData =
-                    Regex("new\\s+DHCPInfo\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(body) ||
-                    Regex("UserDhcpinfo", RegexOption.IGNORE_CASE).containsMatchIn(body)
-                if (hasDeviceData) return
-
-                val reason = when {
-                    body.isBlank() -> "الراوتر أرجع استجابة فارغة"
-                    body.contains("login", ignoreCase = true) ||
-                        body.contains("password", ignoreCase = true) -> "الراوتر أعاد صفحة تسجيل الدخول"
-                    body.contains("<html", ignoreCase = true) -> "الراوتر أعاد صفحة HTML بدل بيانات الأجهزة"
-                    else -> "الراوتر أرجع صيغة بيانات غير متوقعة"
-                }
-                throw IOException("تعذر تأكيد جلسة الدخول: $reason. نوع الاستجابة: ${contentType.ifBlank { "غير محدد" }}.")
-            }
-        } catch (e: IOException) {
-            throw e
-        } catch (e: Exception) {
-            throw IOException("تعذر اختبار جلسة الراوتر: ${e.javaClass.simpleName}.")
-        }
-    }
-
-    suspend fun fetchDevices(): List<RouterDevice> {
-        val request = Request.Builder()
-            .url("$baseUrl/html/bbsp/common/GetLanUserDhcpInfo.asp")
-            .post(FormBody.Builder().build())
-            .header("Accept", "*/*")
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header("Origin", baseUrl)
-            .header("Referer", "$baseUrl/CustomApp/mainpage.asp")
-            .header("Cache-Control", "no-cache")
-            .header("Pragma", "no-cache")
-            .build()
-
-        val responseText = client.newCall(request).execute().use { response ->
+        return client.newCall(protectedRequest).execute().use { response ->
+            recordResponse("PROTECTED", response)
+            val contentType = response.header("Content-Type").orEmpty()
+            val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                val cookieInfo = cookieJar.diagnosticFor(request.url)
-                throw IOException("تعذر قراءة الأجهزة. HTTP ${response.code}. المرسلة: ${cookieInfo.sent}. المحفوظة: ${cookieJar.storedNames()}. المستلمة: ${cookieJar.receivedNames()}. تفاصيل المراحل: ${responseTrace()}.")
+                val cookieInfo = cookieJar.diagnosticFor(protectedRequest.url)
+                throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}). المرسلة: ${cookieInfo.sent}. المحفوظة: ${cookieJar.storedNames()}. المستلمة: ${cookieJar.receivedNames()}. تفاصيل المراحل: ${responseTrace()}.")
             }
-            response.body?.string().orEmpty()
+            val devices = RouterDeviceParser.parse(body)
+            if (devices.isNotEmpty()) return@use devices
+            val emptyDeviceList = Regex(
+                "\\bUserDhcpinfo\\s*=\\s*(?:\\[\\s*]|new\\s+Array\\s*\\(\\s*\\))\\s*;",
+                RegexOption.IGNORE_CASE
+            )
+            if (emptyDeviceList.containsMatchIn(body)) return@use emptyList()
+
+            val reason = when {
+                body.isBlank() -> "الراوتر أرجع استجابة فارغة"
+                body.contains("login", ignoreCase = true) ||
+                    body.contains("password", ignoreCase = true) -> "الراوتر أعاد صفحة تسجيل الدخول"
+                body.contains("<html", ignoreCase = true) -> "الراوتر أعاد صفحة HTML بدل بيانات الأجهزة"
+                else -> "الراوتر أرجع صيغة بيانات غير متوقعة"
+            }
+            throw IOException("تعذر تأكيد جلسة الدخول: $reason. نوع الاستجابة: ${contentType.ifBlank { "غير محدد" }}.")
         }
-        val devices = RouterDeviceParser.parse(responseText)
-        if (devices.isEmpty()) {
-            throw IOException("وصل رد من الراوتر لكن لم نتمكن من استخراج الأجهزة. نحتاج عينة Response منقحة.")
-        }
-        return devices
     }
 
     private fun request(url: String, method: String): Request {
