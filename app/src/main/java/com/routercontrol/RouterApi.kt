@@ -142,7 +142,8 @@ class RouterApi(hostInput: String) {
                 val contentType = response.header("Content-Type").orEmpty()
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}).")
+                    val cookieInfo = cookieJar.diagnosticFor(protectedRequest.url)
+                    throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}). الكوكيز المرسلة: ${cookieInfo.sent}. الكوكيز المستلمة سابقًا: ${cookieJar.receivedNames()}.")
                 }
                 val hasDeviceData =
                     Regex("new\\s+DHCPInfo\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(body) ||
@@ -178,7 +179,10 @@ class RouterApi(hostInput: String) {
             .build()
 
         val responseText = client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("تعذر قراءة الأجهزة. HTTP ${response.code}")
+            if (!response.isSuccessful) {
+                val cookieInfo = cookieJar.diagnosticFor(request.url)
+                throw IOException("تعذر قراءة الأجهزة. HTTP ${response.code}. الكوكيز المرسلة: ${cookieInfo.sent}. الكوكيز المستلمة: ${cookieJar.receivedNames()}.")
+            }
             response.body?.string().orEmpty()
         }
         val devices = RouterDeviceParser.parse(responseText)
@@ -244,9 +248,13 @@ private class RouterCertificateTrustManager : X509TrustManager {
 
 private class RouterCookieJar : CookieJar {
     private val cookies = mutableListOf<Cookie>()
+    private var lastSentUrl: String? = null
+    private var lastSentNames: List<String> = emptyList()
+    private var lastReceivedNames: List<String> = emptyList()
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, newCookies: List<Cookie>) {
+        lastReceivedNames = newCookies.map { it.name }.distinct().sorted()
         cookies.removeAll { old -> newCookies.any { it.name == old.name && it.domain == old.domain && it.path == old.path } }
         cookies.addAll(newCookies)
     }
@@ -254,13 +262,30 @@ private class RouterCookieJar : CookieJar {
     @Synchronized
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         cookies.removeAll { it.expiresAt < System.currentTimeMillis() }
-        return cookies.filter { it.matches(url) }
+        val matching = cookies.filter { it.matches(url) }
+        lastSentUrl = url.encodedPath
+        lastSentNames = matching.map { it.name }.distinct().sorted()
+        return matching
     }
+
+    @Synchronized
+    fun diagnosticFor(url: HttpUrl): CookieDiagnostics {
+        val names = if (lastSentUrl == url.encodedPath) lastSentNames else emptyList()
+        return CookieDiagnostics(
+            sent = if (names.isEmpty()) "لا يوجد" else names.joinToString(", "),
+        )
+    }
+
+    @Synchronized
+    fun receivedNames(): String =
+        if (lastReceivedNames.isEmpty()) "لا يوجد" else lastReceivedNames.joinToString(", ")
 
     @Synchronized
     fun hasCookie(name: String): Boolean =
         cookies.any { it.name == name && it.expiresAt >= System.currentTimeMillis() }
 }
+
+private data class CookieDiagnostics(val sent: String)
 
 private object RouterDeviceParser {
     fun parse(source: String): List<RouterDevice> {
