@@ -120,14 +120,12 @@ class RouterApi(hostInput: String) {
         // Some Huawei firmware versions do not expose the session cookie in a
         // predictable way. Verify the session by requesting a page that requires
         // authentication instead of treating one cookie name as the only proof.
-        if (!hasAuthenticatedSession()) {
-            throw IOException("الراوتر لم يؤكد جلسة الدخول. تأكد من تسجيل الخروج من أي جلسة أخرى ثم أعد المحاولة.")
-        }
+        verifyAuthenticatedSession()
 
         return "تم تسجيل الدخول بنجاح."
     }
 
-    private fun hasAuthenticatedSession(): Boolean {
+    private fun verifyAuthenticatedSession() {
         val protectedRequest = Request.Builder()
             .url("$baseUrl/html/bbsp/common/GetLanUserDhcpInfo.asp")
             .post(FormBody.Builder().build())
@@ -136,15 +134,31 @@ class RouterApi(hostInput: String) {
             .header("Referer", "$baseUrl/")
             .build()
 
-        return try {
+        try {
             client.newCall(protectedRequest).execute().use { response ->
-                if (!response.isSuccessful) return@use false
+                val contentType = response.header("Content-Type").orEmpty()
                 val body = response.body?.string().orEmpty()
-                Regex("new\\s+DHCPInfo\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(body) ||
+                if (!response.isSuccessful) {
+                    throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}).")
+                }
+                val hasDeviceData =
+                    Regex("new\\s+DHCPInfo\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(body) ||
                     Regex("UserDhcpinfo", RegexOption.IGNORE_CASE).containsMatchIn(body)
+                if (hasDeviceData) return
+
+                val reason = when {
+                    body.isBlank() -> "الراوتر أرجع استجابة فارغة"
+                    body.contains("login", ignoreCase = true) ||
+                        body.contains("password", ignoreCase = true) -> "الراوتر أعاد صفحة تسجيل الدخول"
+                    body.contains("<html", ignoreCase = true) -> "الراوتر أعاد صفحة HTML بدل بيانات الأجهزة"
+                    else -> "الراوتر أرجع صيغة بيانات غير متوقعة"
+                }
+                throw IOException("تعذر تأكيد جلسة الدخول: $reason. نوع الاستجابة: ${contentType.ifBlank { "غير محدد" }}.")
             }
-        } catch (_: Exception) {
-            false
+        } catch (e: IOException) {
+            throw e
+        } catch (e: Exception) {
+            throw IOException("تعذر اختبار جلسة الراوتر: ${e.javaClass.simpleName}.")
         }
     }
 
