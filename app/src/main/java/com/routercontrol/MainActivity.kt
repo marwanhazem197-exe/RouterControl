@@ -147,10 +147,10 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                             status = "جاري إنشاء جلسة وتسجيل الدخول..."
                             try {
                                 val client = RouterApi(routerIp)
-                                client.login(username, password)
+                                withContext(Dispatchers.IO) { client.login(username, password) }
                                 api = client
                                 loggedIn = true
-                                devices = client.fetchDevices()
+                                devices = withContext(Dispatchers.IO) { client.fetchDevices() }
                                 status = "تم جلب ${devices.size} جهاز."
                                 password = ""
                             } catch (error: Exception) {
@@ -171,7 +171,7 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                     scope.launch {
                         busy = true
                         try {
-                            devices = api?.fetchDevices().orEmpty()
+                            devices = withContext(Dispatchers.IO) { api?.fetchDevices().orEmpty() }
                             status = "تم تحديث القائمة: ${devices.size} جهاز."
                         } catch (error: Exception) {
                             status = error.message ?: "تعذر تحديث القائمة."
