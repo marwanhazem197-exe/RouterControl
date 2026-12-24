@@ -102,20 +102,50 @@ class RouterApi(hostInput: String) {
             .header("X-Requested-With", "XMLHttpRequest")
             .build()
 
-        client.newCall(loginRequest).execute().use { response ->
+        val loginResponse = client.newCall(loginRequest).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 throw IOException("فشل تسجيل الدخول. HTTP ${response.code}")
             }
-            val hasSession = cookieJar.hasCookie("CookieHttps")
-            val rejected = body.contains("login failed", ignoreCase = true) ||
-                body.contains("invalid password", ignoreCase = true) ||
-                body.contains("用户名或密码错误")
-            if (rejected || !hasSession) {
-                throw IOException("لم يتم تأكيد تسجيل الدخول. راجع بيانات الدخول أو استجابة الراوتر.")
-            }
+            body
         }
+
+        val rejected = loginResponse.contains("login failed", ignoreCase = true) ||
+            loginResponse.contains("invalid password", ignoreCase = true) ||
+            loginResponse.contains("用户名或密码错误")
+        if (rejected) {
+            throw IOException("الراوتر رفض تسجيل الدخول. راجع اسم المستخدم وكلمة المرور.")
+        }
+
+        // Some Huawei firmware versions do not expose the session cookie in a
+        // predictable way. Verify the session by requesting a page that requires
+        // authentication instead of treating one cookie name as the only proof.
+        if (!hasAuthenticatedSession()) {
+            throw IOException("الراوتر لم يؤكد جلسة الدخول. تأكد من تسجيل الخروج من أي جلسة أخرى ثم أعد المحاولة.")
+        }
+
         return "تم تسجيل الدخول بنجاح."
+    }
+
+    private fun hasAuthenticatedSession(): Boolean {
+        val protectedRequest = Request.Builder()
+            .url("$baseUrl/html/bbsp/common/GetLanUserDhcpInfo.asp")
+            .post(FormBody.Builder().build())
+            .header("Accept", "*/*")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Referer", "$baseUrl/")
+            .build()
+
+        return try {
+            client.newCall(protectedRequest).execute().use { response ->
+                if (!response.isSuccessful) return@use false
+                val body = response.body?.string().orEmpty()
+                Regex("new\\s+DHCPInfo\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(body) ||
+                    Regex("UserDhcpinfo", RegexOption.IGNORE_CASE).containsMatchIn(body)
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     suspend fun fetchDevices(): List<RouterDevice> {
