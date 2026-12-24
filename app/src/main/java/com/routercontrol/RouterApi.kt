@@ -1,5 +1,6 @@
 package com.routercontrol
 
+import android.util.Base64
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.FormBody
@@ -108,7 +109,8 @@ class RouterApi(hostInput: String) {
 
         val loginBody = FormBody.Builder()
             .add("UserName", username)
-            .add("PassWord", password)
+            // Match the router web form: Base64 first, then form encoding in OkHttp.
+            .add("PassWord", Base64.encodeToString(password.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
             .add("Language", "english")
             .add("x.X_HW_Token", token)
             .build()
