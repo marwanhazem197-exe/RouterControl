@@ -41,6 +41,22 @@ class RouterApi(hostInput: String) {
     private val baseUrl = "https://$host"
 
     private val cookieJar = RouterCookieJar()
+    private val responseDiagnostics = mutableListOf<String>()
+
+    @Synchronized
+    private fun recordResponse(step: String, response: okhttp3.Response) {
+        val rawCookieNames = response.headers.values("Set-Cookie").mapNotNull { header ->
+            header.substringBefore(';').substringBefore('=').trim().takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) }
+        }.distinct().sorted()
+        val parsedCookieNames = response.headers.values("Set-Cookie").mapNotNull { header ->
+            Cookie.parse(response.request.url, header)?.name
+        }.distinct().sorted()
+        responseDiagnostics.removeAll { it.startsWith("$step:") }
+        responseDiagnostics.add("$step: HTTP ${response.code}; Set-Cookie headers=${if (rawCookieNames.isEmpty()) "لا يوجد" else rawCookieNames.joinToString(",")}; parsed=${if (parsedCookieNames.isEmpty()) "لا يوجد" else parsedCookieNames.joinToString(",")}")
+    }
+
+    @Synchronized
+    private fun responseTrace(): String = responseDiagnostics.joinToString(" | ").ifBlank { "لا توجد تفاصيل" }
     private val pinnedTrustManager = RouterCertificateTrustManager()
     private val sslContext = SSLContext.getInstance("TLS").apply {
         init(null, arrayOf(pinnedTrustManager), java.security.SecureRandom())
@@ -67,6 +83,7 @@ class RouterApi(hostInput: String) {
             .header("Accept", "text/html,application/xhtml+xml")
             .build()
         client.newCall(root).execute().use { response ->
+            recordResponse("ROOT", response)
             if (!response.isSuccessful) {
                 throw IOException("تعذر فتح صفحة الراوتر. HTTP ${response.code}")
             }
@@ -80,6 +97,7 @@ class RouterApi(hostInput: String) {
             .build()
 
         val token = client.newCall(tokenRequest).execute().use { response ->
+            recordResponse("TOKEN", response)
             if (!response.isSuccessful) throw IOException("فشل طلب رمز الحماية. HTTP ${response.code}")
             response.body?.string()?.trim()?.trim('"', '\'')?.trim()
                 ?: throw IOException("الراوتر لم يُرجع رمز الحماية.")
@@ -103,6 +121,7 @@ class RouterApi(hostInput: String) {
             .build()
 
         val loginResponse = client.newCall(loginRequest).execute().use { response ->
+            recordResponse("LOGIN", response)
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 throw IOException("فشل تسجيل الدخول. HTTP ${response.code}")
@@ -139,11 +158,12 @@ class RouterApi(hostInput: String) {
 
         try {
             client.newCall(protectedRequest).execute().use { response ->
+                recordResponse("PROTECTED", response)
                 val contentType = response.header("Content-Type").orEmpty()
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val cookieInfo = cookieJar.diagnosticFor(protectedRequest.url)
-                    throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}). المرسلة: ${cookieInfo.sent}. المحفوظة حاليًا: ${cookieJar.storedNames()}. المستلمة خلال الجلسة: ${cookieJar.receivedNames()}.")
+                    throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}). المرسلة: ${cookieInfo.sent}. المحفوظة: ${cookieJar.storedNames()}. المستلمة: ${cookieJar.receivedNames()}. تفاصيل المراحل: ${responseTrace()}.")
                 }
                 val hasDeviceData =
                     Regex("new\\s+DHCPInfo\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(body) ||
@@ -181,7 +201,7 @@ class RouterApi(hostInput: String) {
         val responseText = client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 val cookieInfo = cookieJar.diagnosticFor(request.url)
-                throw IOException("تعذر قراءة الأجهزة. HTTP ${response.code}. المرسلة: ${cookieInfo.sent}. المحفوظة حاليًا: ${cookieJar.storedNames()}. المستلمة خلال الجلسة: ${cookieJar.receivedNames()}.")
+                throw IOException("تعذر قراءة الأجهزة. HTTP ${response.code}. المرسلة: ${cookieInfo.sent}. المحفوظة: ${cookieJar.storedNames()}. المستلمة: ${cookieJar.receivedNames()}. تفاصيل المراحل: ${responseTrace()}.")
             }
             response.body?.string().orEmpty()
         }
