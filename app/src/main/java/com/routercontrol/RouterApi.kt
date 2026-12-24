@@ -131,7 +131,10 @@ class RouterApi(hostInput: String) {
             .post(FormBody.Builder().build())
             .header("Accept", "*/*")
             .header("X-Requested-With", "XMLHttpRequest")
-            .header("Referer", "$baseUrl/")
+            .header("Origin", baseUrl)
+            .header("Referer", "$baseUrl/CustomApp/mainpage.asp")
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
             .build()
 
         try {
@@ -168,7 +171,10 @@ class RouterApi(hostInput: String) {
             .post(FormBody.Builder().build())
             .header("Accept", "*/*")
             .header("X-Requested-With", "XMLHttpRequest")
-            .header("Referer", "$baseUrl/")
+            .header("Origin", baseUrl)
+            .header("Referer", "$baseUrl/CustomApp/mainpage.asp")
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
             .build()
 
         val responseText = client.newCall(request).execute().use { response ->
