@@ -22,6 +22,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -37,17 +39,37 @@ private val Muted = Color(0xFF9AA7B5)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { RouterControlApp() }
+        setContent { RouterControlApp(lifecycle) }
     }
 }
 
 @Composable
-fun RouterControlApp() {
+fun RouterControlApp(lifecycle: Lifecycle) {
     var routerIp by remember { mutableStateOf("192.168.100.1") }
     var connection by remember { mutableStateOf("غير متصل") }
     var details by remember { mutableStateOf("اتصل بشبكة الراوتر ثم اختبر الاتصال.") }
     var selected by remember { mutableIntStateOf(0) }
+    val session = remember(routerIp) { RouterSession() }
+    val sessionClient = session.api
     val scope = rememberCoroutineScope()
+    LaunchedEffect(lifecycle, session, sessionClient) {
+        val client = sessionClient ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (session.fault.isEmpty()) {
+                delay(15_000)
+                if (session.busy.value || session.fault.isNotEmpty()) continue
+                session.probing = true
+                try {
+                    withContext(Dispatchers.IO) { client.fetchDevices() }
+                    session.confirmRead()
+                } catch (error: java.io.IOException) {
+                    session.failRead(error)
+                } finally {
+                    session.probing = false
+                }
+            }
+        }
+    }
     MaterialTheme(colorScheme = darkColorScheme(background = Bg, surface = Panel, primary = Accent, onBackground = Color.White, onSurface = Color.White)) {
         Scaffold(containerColor = Bg, bottomBar = {
             NavigationBar(containerColor = Panel) {
@@ -65,7 +87,7 @@ fun RouterControlApp() {
                         details = result.second
                     } },
                     onPing = { scope.launch { details = pingRouter(routerIp) } })
-                1 -> DevicesScreen(padding, routerIp)
+                1 -> DevicesScreen(padding, routerIp, session)
                 else -> SettingsScreen(padding, routerIp)
             }
         }
@@ -126,23 +148,26 @@ private fun MetricCard(title: String, value: String, subtitle: String, modifier:
 }
 
 @Composable
-private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
+private fun DevicesScreen(padding: PaddingValues, routerIp: String, session: RouterSession) {
     val context = LocalContext.current
     val devicePreferences = remember(context, routerIp) {
         DevicePreferences(context.getSharedPreferences("router_devices", Context.MODE_PRIVATE), routerIp)
     }
     var username by remember { mutableStateOf("admin") }
     var password by remember { mutableStateOf("") }
-    var devices by remember { mutableStateOf<List<RouterDevice>>(emptyList()) }
-    var status by remember { mutableStateOf("سجّل الدخول لقراءة الأجهزة المتصلة.") }
-    var busy by remember { mutableStateOf(false) }
-    var loggedIn by remember { mutableStateOf(false) }
-    var api by remember { mutableStateOf<RouterApi?>(null) }
-    var filter by remember { mutableStateOf<WifiMacFilter?>(null) }
+    val devices = session.devices
+    var status by remember(session) { mutableStateOf(
+        if (session.api == null) "سجّل الدخول لقراءة الأجهزة المتصلة." else "تم جلب ${session.devices.size} جهاز."
+    ) }
+    var busy by session.busy
+    val api = session.api
+    val loggedIn = api != null
+    val canUseSession = !busy && !session.probing && session.fault.isEmpty()
+    val filter = session.wifiFilter
     var filterStatus by remember { mutableStateOf("") }
     var blockTarget by remember { mutableStateOf<RouterDevice?>(null) }
     var unblockTarget by remember { mutableStateOf<WifiMacRule?>(null) }
-    var internetFilter by remember { mutableStateOf<InternetMacFilter?>(null) }
+    val internetFilter = session.internetFilter
     var internetStatus by remember { mutableStateOf("") }
     var pauseTarget by remember { mutableStateOf<RouterDevice?>(null) }
     var resumeTarget by remember { mutableStateOf<InternetMacRule?>(null) }
@@ -152,29 +177,43 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
     val scope = rememberCoroutineScope()
 
     fun showDevices(found: List<RouterDevice>) {
-        devices = found
+        session.devices = found
         val newlySeen = devicePreferences.recordDevices(found)
         if (newlySeen.isNotEmpty()) newDevices = (newDevices + newlySeen).distinctBy { it.mac }
     }
 
+    suspend fun filterError(client: RouterApi, error: java.io.IOException): String {
+        if (error is RouterReadException && error.accessDenied) {
+            try {
+                withContext(Dispatchers.IO) { client.fetchDevices() }
+                session.confirmRead()
+                return "قراءة الأجهزة نجحت، لكن الراوتر رفض قراءة قواعد الفلترة (HTTP ${error.status})."
+            } catch (probeError: java.io.IOException) {
+                session.failRead(probeError)
+            }
+        }
+        return error.message ?: "تعذر قراءة حالة الفلترة."
+    }
+
     fun updateFilter(request: suspend RouterApi.() -> WifiMacFilter, result: String? = null) {
         val client = api ?: return
-        if (busy) return
+        if (busy || session.probing || session.fault.isNotEmpty()) return
         busy = true
         scope.launch {
             try {
-                filter = withContext(Dispatchers.IO) { client.request() }
+                session.wifiFilter = withContext(Dispatchers.IO) { client.request() }
                 filterStatus = result.orEmpty()
                 if (result != null) {
                     try {
                         showDevices(withContext(Dispatchers.IO) { client.fetchDevices() })
-                    } catch (_: java.io.IOException) {
+                    } catch (error: java.io.IOException) {
+                        session.failRead(error)
                         filterStatus = "$result تعذر تحديث قائمة الأجهزة المتصلة."
                     }
                 }
             } catch (error: java.io.IOException) {
-                filter = null
-                filterStatus = error.message ?: "تعذر قراءة حالة الفلترة."
+                session.wifiFilter = null
+                filterStatus = filterError(client, error)
             } finally {
                 timers = devicePreferences.timers()
                 busy = false
@@ -184,15 +223,15 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
 
     fun updateInternetFilter(request: suspend RouterApi.() -> InternetMacFilter, result: String = "") {
         val client = api ?: return
-        if (busy) return
+        if (busy || session.probing || session.fault.isNotEmpty()) return
         busy = true
         scope.launch {
             try {
-                internetFilter = withContext(Dispatchers.IO) { client.request() }
+                session.internetFilter = withContext(Dispatchers.IO) { client.request() }
                 internetStatus = result
             } catch (error: java.io.IOException) {
-                internetFilter = null
-                internetStatus = error.message ?: "تعذر قراءة قواعد الإنترنت."
+                session.internetFilter = null
+                internetStatus = filterError(client, error)
             } finally {
                 busy = false
             }
@@ -206,16 +245,17 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
         while (true) {
             now = System.currentTimeMillis()
             val due = timers.firstOrNull { it.expiresAt <= now }
-            if (due != null && !busy && now >= retryAt) {
+            if (due != null && !busy && !session.probing && session.fault.isEmpty() && now >= retryAt) {
                 busy = true
                 try {
-                    filter = withContext(Dispatchers.IO) {
+                    session.wifiFilter = withContext(Dispatchers.IO) {
                         val updated = client.unblockWifiDevice(due.rule)
                         devicePreferences.clear(due.rule)
                         updated
                     }
                     filterStatus = "انتهت مدة الحظر واتأكد فكه."
-                } catch (_: java.io.IOException) {
+                } catch (error: java.io.IOException) {
+                    filterError(client, error)
                     retryAt = System.currentTimeMillis() + 60_000L
                     filterStatus = "انتهت مدة الحظر، ولسه فك الحظر غير مؤكد. هنحاول تاني مع استمرار الجلسة."
                 } finally {
@@ -305,21 +345,21 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                             try {
                                 val client = RouterApi(routerIp)
                                 showDevices(withContext(Dispatchers.IO) { client.login(username, password) })
-                                api = client
-                                loggedIn = true
-                                status = "تم جلب ${devices.size} جهاز."
+                                session.api = client
+                                session.confirmRead()
+                                status = "تم جلب ${session.devices.size} جهاز."
                                 password = ""
                                 try {
-                                    filter = withContext(Dispatchers.IO) { client.fetchWifiMacFilter() }
+                                    session.wifiFilter = withContext(Dispatchers.IO) { client.fetchWifiMacFilter() }
                                     filterStatus = ""
                                 } catch (error: java.io.IOException) {
-                                    filterStatus = error.message ?: "تعذر قراءة حالة الفلترة."
+                                    filterStatus = filterError(client, error)
                                 }
                                 try {
-                                    internetFilter = withContext(Dispatchers.IO) { client.fetchInternetMacFilter() }
+                                    session.internetFilter = withContext(Dispatchers.IO) { client.fetchInternetMacFilter() }
                                     internetStatus = ""
                                 } catch (error: java.io.IOException) {
-                                    internetStatus = error.message ?: "تعذر قراءة قواعد الإنترنت."
+                                    internetStatus = filterError(client, error)
                                 }
                             } catch (error: Exception) {
                                 status = error.message ?: "حدث خطأ غير متوقع."
@@ -333,23 +373,35 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
             }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("تم تسجيل الدخول", color = Accent, fontWeight = FontWeight.SemiBold)
+                Text(if (session.fault.isEmpty()) "تم تسجيل الدخول" else "الجلسة غير صالحة", color = Accent, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.weight(1f))
-                TextButton(enabled = !busy, onClick = {
+                TextButton(enabled = !busy && !session.probing, onClick = {
+                    if (busy || session.probing) return@TextButton
+                    if (session.fault.isNotEmpty()) {
+                        session.reset()
+                        status = "سجّل الدخول للراوتر من جديد."
+                        return@TextButton
+                    }
                     scope.launch {
                         busy = true
                         try {
                             val client = api ?: return@launch
                             showDevices(withContext(Dispatchers.IO) { client.fetchDevices() })
-                            status = "تم تحديث القائمة: ${devices.size} جهاز."
+                            session.confirmRead()
+                            status = "تم تحديث القائمة: ${session.devices.size} جهاز."
                         } catch (error: Exception) {
+                            if (error is java.io.IOException) session.failRead(error)
                             status = error.message ?: "تعذر تحديث القائمة."
                         } finally { busy = false }
                     }
-                }) { Icon(Icons.Default.Refresh, null); Text("تحديث") }
+                }) {
+                    if (session.fault.isEmpty()) Icon(Icons.Default.Refresh, null)
+                    Text(if (session.fault.isEmpty()) "تحديث" else "إعادة تسجيل الدخول")
+                }
             }
         }
         Text(status, color = Muted, fontSize = 12.sp)
+        if (loggedIn) Text(session.fault.ifEmpty { session.notice }, color = Muted, fontSize = 12.sp)
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Accent)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(9.dp), contentPadding = PaddingValues(bottom = 18.dp)) {
             if (loggedIn) {
@@ -367,7 +419,7 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("قواعد حظر Wi-Fi", color = Accent, modifier = Modifier.weight(1f))
-                        TextButton(enabled = !busy, onClick = { updateFilter({ fetchWifiMacFilter() }) }) {
+                        TextButton(enabled = canUseSession, onClick = { updateFilter({ fetchWifiMacFilter() }) }) {
                             Text("تحديث القواعد")
                         }
                     }
@@ -393,14 +445,14 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                                         color = Accent, fontSize = 12.sp)
                                 }
                         }
-                        TextButton(enabled = !busy && currentFilter?.blacklist == true,
+                        TextButton(enabled = canUseSession && currentFilter?.blacklist == true,
                             onClick = { unblockTarget = rule }) { Text("فك الحظر") }
                     }
                 }
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("قواعد إيقاف الإنترنت", color = Accent, modifier = Modifier.weight(1f))
-                        TextButton(enabled = !busy, onClick = { updateInternetFilter({ fetchInternetMacFilter() }) }) {
+                        TextButton(enabled = canUseSession, onClick = { updateInternetFilter({ fetchInternetMacFilter() }) }) {
                             Text("تحديث القواعد")
                         }
                     }
@@ -416,7 +468,7 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                             Text(rule.deviceName.ifBlank { rule.mac })
                             Text(rule.mac, color = Muted, fontSize = 12.sp)
                         }
-                        TextButton(enabled = !busy && wan?.blacklist == true, onClick = { resumeTarget = rule }) {
+                        TextButton(enabled = canUseSession && wan?.blacklist == true, onClick = { resumeTarget = rule }) {
                             Text(if (wan?.enabled == true) "استعادة الإنترنت" else "إزالة القاعدة")
                         }
                     }
@@ -424,7 +476,7 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
             }
             items(devices) { device ->
                 val mac = WifiMacFilterPage.normalizeMac(device.mac)
-                val canManage = !busy && device.ip != routerIp && mac != null
+                val canManage = canUseSession && device.ip != routerIp && mac != null
                 val canBlock = canManage && currentFilter?.blacklist == true
                 val canPause = canManage && wan?.blacklist == true && (wan.enabled || wan.rules.all { it.mac == mac })
                 DeviceCard(

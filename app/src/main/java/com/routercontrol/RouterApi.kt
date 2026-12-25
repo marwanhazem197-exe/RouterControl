@@ -32,6 +32,10 @@ data class RouterDevice(
         get() = name.ifBlank { deviceType.ifBlank { "جهاز غير معروف" } }
 }
 
+internal class RouterReadException(val status: Int, message: String) : IOException(message) {
+    val accessDenied: Boolean get() = status == 401 || status == 403
+}
+
 class RouterApi(hostInput: String) {
     private val host = hostInput.trim()
         .removePrefix("https://")
@@ -162,7 +166,7 @@ class RouterApi(hostInput: String) {
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val cookieInfo = cookieJar.diagnosticFor(protectedRequest.url)
-                throw IOException("فشل اختبار جلسة الراوتر (HTTP ${response.code}). المرسلة: ${cookieInfo.sent}. المحفوظة: ${cookieJar.storedNames()}. المستلمة: ${cookieJar.receivedNames()}. تفاصيل المراحل: ${responseTrace()}.")
+                throw RouterReadException(response.code, "فشل اختبار جلسة الراوتر (HTTP ${response.code}). المرسلة: ${cookieInfo.sent}. المحفوظة: ${cookieJar.storedNames()}. المستلمة: ${cookieJar.receivedNames()}. تفاصيل المراحل: ${responseTrace()}.")
             }
             val devices = RouterDeviceParser.parse(body)
             if (devices.isNotEmpty()) return@use devices
@@ -338,7 +342,7 @@ class RouterApi(hostInput: String) {
             .header("Cache-Control", "no-cache")
             .build()
         return client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("تعذر قراءة قواعد الفلترة. HTTP ${response.code}")
+            if (!response.isSuccessful) throw RouterReadException(response.code, "تعذر قراءة قواعد الفلترة. HTTP ${response.code}")
             response.body?.string().orEmpty()
         }
     }
