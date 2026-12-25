@@ -1,4 +1,5 @@
 package com.routercontrol
+import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -15,12 +16,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
@@ -124,6 +127,10 @@ private fun MetricCard(title: String, value: String, subtitle: String, modifier:
 
 @Composable
 private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
+    val context = LocalContext.current
+    val devicePreferences = remember(context, routerIp) {
+        DevicePreferences(context.getSharedPreferences("router_devices", Context.MODE_PRIVATE), routerIp)
+    }
     var username by remember { mutableStateOf("admin") }
     var password by remember { mutableStateOf("") }
     var devices by remember { mutableStateOf<List<RouterDevice>>(emptyList()) }
@@ -135,7 +142,20 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
     var filterStatus by remember { mutableStateOf("") }
     var blockTarget by remember { mutableStateOf<RouterDevice?>(null) }
     var unblockTarget by remember { mutableStateOf<WifiMacRule?>(null) }
+    var internetFilter by remember { mutableStateOf<InternetMacFilter?>(null) }
+    var internetStatus by remember { mutableStateOf("") }
+    var pauseTarget by remember { mutableStateOf<RouterDevice?>(null) }
+    var resumeTarget by remember { mutableStateOf<InternetMacRule?>(null) }
+    var newDevices by remember(routerIp) { mutableStateOf<List<RouterDevice>>(emptyList()) }
+    var timers by remember(routerIp) { mutableStateOf(devicePreferences.timers()) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val scope = rememberCoroutineScope()
+
+    fun showDevices(found: List<RouterDevice>) {
+        devices = found
+        val newlySeen = devicePreferences.recordDevices(found)
+        if (newlySeen.isNotEmpty()) newDevices = (newDevices + newlySeen).distinctBy { it.mac }
+    }
 
     fun updateFilter(request: suspend RouterApi.() -> WifiMacFilter, result: String? = null) {
         val client = api ?: return
@@ -147,7 +167,7 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                 filterStatus = result.orEmpty()
                 if (result != null) {
                     try {
-                        devices = withContext(Dispatchers.IO) { client.fetchDevices() }
+                        showDevices(withContext(Dispatchers.IO) { client.fetchDevices() })
                     } catch (_: java.io.IOException) {
                         filterStatus = "$result تعذر تحديث قائمة الأجهزة المتصلة."
                     }
@@ -156,17 +176,98 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                 filter = null
                 filterStatus = error.message ?: "تعذر قراءة حالة الفلترة."
             } finally {
+                timers = devicePreferences.timers()
                 busy = false
             }
         }
     }
 
+    fun updateInternetFilter(request: suspend RouterApi.() -> InternetMacFilter, result: String = "") {
+        val client = api ?: return
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                internetFilter = withContext(Dispatchers.IO) { client.request() }
+                internetStatus = result
+            } catch (error: java.io.IOException) {
+                internetFilter = null
+                internetStatus = error.message ?: "تعذر قراءة قواعد الإنترنت."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    LaunchedEffect(api, devicePreferences, timers.isNotEmpty()) {
+        val client = api ?: return@LaunchedEffect
+        if (timers.isEmpty()) return@LaunchedEffect
+        var retryAt = 0L
+        while (true) {
+            now = System.currentTimeMillis()
+            val due = timers.firstOrNull { it.expiresAt <= now }
+            if (due != null && !busy && now >= retryAt) {
+                busy = true
+                try {
+                    filter = withContext(Dispatchers.IO) {
+                        val updated = client.unblockWifiDevice(due.rule)
+                        devicePreferences.clear(due.rule)
+                        updated
+                    }
+                    filterStatus = "انتهت مدة الحظر واتأكد فكه."
+                } catch (_: java.io.IOException) {
+                    retryAt = System.currentTimeMillis() + 60_000L
+                    filterStatus = "انتهت مدة الحظر، ولسه فك الحظر غير مؤكد. هنحاول تاني مع استمرار الجلسة."
+                } finally {
+                    timers = devicePreferences.timers()
+                    busy = false
+                }
+            }
+            delay(1000)
+        }
+    }
+
     val currentFilter = filter
+    val wan = internetFilter
+    pauseTarget?.let { device ->
+        AlertDialog(
+            onDismissRequest = { pauseTarget = null },
+            title = { Text("إيقاف الإنترنت عن ${device.displayName}؟") },
+            text = { Text("القاعدة تخص الإنترنت، والجهاز يفضل متصل بالـWi-Fi. اتأكد إنه مش جهاز الإدارة.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pauseTarget = null
+                    updateInternetFilter({ pauseInternet(device) }, "الراوتر أكد قاعدة إيقاف الإنترنت.")
+                }) { Text("إيقاف الإنترنت") }
+            },
+            dismissButton = { TextButton(onClick = { pauseTarget = null }) { Text("إلغاء") } }
+        )
+    }
+    resumeTarget?.let { rule ->
+        AlertDialog(
+            onDismissRequest = { resumeTarget = null },
+            title = { Text("إزالة قاعدة الإنترنت؟") },
+            text = { Text("${rule.deviceName.ifBlank { rule.mac }} · ${rule.mac}") },
+            confirmButton = {
+                TextButton(onClick = {
+                    resumeTarget = null
+                    updateInternetFilter({ resumeInternet(rule) }, "الراوتر أكد إزالة قاعدة الإنترنت.")
+                }) { Text("إزالة القاعدة") }
+            },
+            dismissButton = { TextButton(onClick = { resumeTarget = null }) { Text("إلغاء") } }
+        )
+    }
     blockTarget?.let { device ->
         if (currentFilter != null) {
-            BlockWifiDeviceDialog(device, currentFilter, onDismiss = { blockTarget = null }) { ssid ->
+            BlockWifiDeviceDialog(device, currentFilter, onDismiss = { blockTarget = null }) { ssid, minutes ->
                 blockTarget = null
-                updateFilter({ blockWifiDevice(device, ssid) }, "اتأكد حظر الجهاز على الشبكة المختارة.")
+                updateFilter({
+                    if (minutes == null) blockWifiDevice(device, ssid) else {
+                        blockWifiDevice(device, ssid) { rule ->
+                            devicePreferences.schedule(TimedWifiBlock(rule, System.currentTimeMillis() + minutes * 60_000L))
+                        }
+                    }
+                }, if (minutes == null) "اتأكد حظر الجهاز على الشبكة المختارة." else "اتأكد الحظر المؤقت لمدة $minutes دقيقة.")
             }
         }
     }
@@ -178,7 +279,11 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
             confirmButton = {
                 TextButton(onClick = {
                     unblockTarget = null
-                    updateFilter({ unblockWifiDevice(rule) }, "اتأكد حذف قاعدة الحظر من الراوتر.")
+                    updateFilter({
+                        val updated = unblockWifiDevice(rule)
+                        devicePreferences.clear(rule)
+                        updated
+                    }, "اتأكد حذف قاعدة الحظر من الراوتر.")
                 }) { Text("فك الحظر") }
             },
             dismissButton = { TextButton(onClick = { unblockTarget = null }) { Text("إلغاء") } }
@@ -199,7 +304,7 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                             status = "جاري إنشاء جلسة وتسجيل الدخول..."
                             try {
                                 val client = RouterApi(routerIp)
-                                devices = withContext(Dispatchers.IO) { client.login(username, password) }
+                                showDevices(withContext(Dispatchers.IO) { client.login(username, password) })
                                 api = client
                                 loggedIn = true
                                 status = "تم جلب ${devices.size} جهاز."
@@ -209,6 +314,12 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                                     filterStatus = ""
                                 } catch (error: java.io.IOException) {
                                     filterStatus = error.message ?: "تعذر قراءة حالة الفلترة."
+                                }
+                                try {
+                                    internetFilter = withContext(Dispatchers.IO) { client.fetchInternetMacFilter() }
+                                    internetStatus = ""
+                                } catch (error: java.io.IOException) {
+                                    internetStatus = error.message ?: "تعذر قراءة قواعد الإنترنت."
                                 }
                             } catch (error: Exception) {
                                 status = error.message ?: "حدث خطأ غير متوقع."
@@ -228,7 +339,8 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                     scope.launch {
                         busy = true
                         try {
-                            devices = withContext(Dispatchers.IO) { api?.fetchDevices().orEmpty() }
+                            val client = api ?: return@launch
+                            showDevices(withContext(Dispatchers.IO) { client.fetchDevices() })
                             status = "تم تحديث القائمة: ${devices.size} جهاز."
                         } catch (error: Exception) {
                             status = error.message ?: "تعذر تحديث القائمة."
@@ -241,6 +353,17 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Accent)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(9.dp), contentPadding = PaddingValues(bottom = 18.dp)) {
             if (loggedIn) {
+                if (newDevices.isNotEmpty()) {
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+                            Column(Modifier.padding(12.dp)) {
+                                Text("أجهزة جديدة على الشبكة", color = Accent, fontWeight = FontWeight.Bold)
+                                newDevices.forEach { Text("${it.displayName} · ${it.mac}", color = Muted, fontSize = 12.sp) }
+                                TextButton(onClick = { newDevices = emptyList() }) { Text("تم") }
+                            }
+                        }
+                    }
+                }
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("قواعد حظر Wi-Fi", color = Accent, modifier = Modifier.weight(1f))
@@ -249,6 +372,9 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                         }
                     }
                     if (filterStatus.isNotBlank()) Text(filterStatus, color = Muted, fontSize = 12.sp)
+                    if (timers.isNotEmpty()) {
+                        Text("فك الحظر المؤقت يتطلب بقاء صفحة الأجهزة مفتوحة والجلسة متصلة. لو خرجت، التطبيق هيحاول يفكّه بعد تسجيل الدخول تاني.", color = Muted, fontSize = 12.sp)
+                    }
                     if (currentFilter?.blacklist == false) {
                         Text("الراوتر في وضع قائمة السماح. إدارة الحظر غير متاحة في هذا الوضع.", color = Muted)
                     } else if (currentFilter?.enabled == false) {
@@ -260,16 +386,52 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                         Column(Modifier.weight(1f)) {
                             Text(rule.deviceName.ifBlank { rule.mac })
                             Text("${rule.mac} · ${rule.ssid}", color = Muted, fontSize = 12.sp)
+                            timers.firstOrNull { it.rule.id == rule.id && it.rule.mac == rule.mac && it.rule.ssid == rule.ssid }
+                                ?.let { block ->
+                                    val seconds = ((block.expiresAt - now).coerceAtLeast(0) + 999) / 1000
+                                    Text(if (seconds == 0L) "بانتظار تأكيد الفك" else "فك تلقائي بعد ${seconds / 60}د ${seconds % 60}ث",
+                                        color = Accent, fontSize = 12.sp)
+                                }
                         }
                         TextButton(enabled = !busy && currentFilter?.blacklist == true,
                             onClick = { unblockTarget = rule }) { Text("فك الحظر") }
                     }
                 }
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("قواعد إيقاف الإنترنت", color = Accent, modifier = Modifier.weight(1f))
+                        TextButton(enabled = !busy, onClick = { updateInternetFilter({ fetchInternetMacFilter() }) }) {
+                            Text("تحديث القواعد")
+                        }
+                    }
+                    if (internetStatus.isNotBlank()) Text(internetStatus, color = Muted, fontSize = 12.sp)
+                    if (wan?.blacklist == false) Text("فلترة الإنترنت في وضع قائمة السماح.", color = Muted)
+                    if (wan?.enabled == false && wan.rules.isNotEmpty()) {
+                        Text("الفلترة متوقفة وتوجد قواعد محفوظة. راجع القواعد قبل تفعيلها.", color = Muted, fontSize = 12.sp)
+                    }
+                }
+                items(wan?.rules.orEmpty(), key = { it.id }) { rule ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(rule.deviceName.ifBlank { rule.mac })
+                            Text(rule.mac, color = Muted, fontSize = 12.sp)
+                        }
+                        TextButton(enabled = !busy && wan?.blacklist == true, onClick = { resumeTarget = rule }) {
+                            Text(if (wan?.enabled == true) "استعادة الإنترنت" else "إزالة القاعدة")
+                        }
+                    }
+                }
             }
             items(devices) { device ->
-                val canBlock = currentFilter?.blacklist == true && !busy && device.ip != routerIp &&
-                    WifiMacFilterPage.normalizeMac(device.mac) != null
-                DeviceCard(device, if (canBlock) ({ blockTarget = device }) else null)
+                val mac = WifiMacFilterPage.normalizeMac(device.mac)
+                val canManage = !busy && device.ip != routerIp && mac != null
+                val canBlock = canManage && currentFilter?.blacklist == true
+                val canPause = canManage && wan?.blacklist == true && (wan.enabled || wan.rules.all { it.mac == mac })
+                DeviceCard(
+                    device,
+                    if (canBlock) ({ blockTarget = device }) else null,
+                    if (canPause) ({ pauseTarget = device }) else null
+                )
             }
         }
     }
@@ -280,9 +442,10 @@ private fun BlockWifiDeviceDialog(
     device: RouterDevice,
     filter: WifiMacFilter,
     onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit
+    onConfirm: (String, Int?) -> Unit
 ) {
     var selectedSsid by remember(device.mac) { mutableStateOf<String?>(null) }
+    var minutes by remember(device.mac) { mutableStateOf<Int?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("حظر ${device.displayName} من Wi-Fi؟") },
@@ -297,10 +460,17 @@ private fun BlockWifiDeviceDialog(
                         Text(ssid)
                     }
                 }
+                Text("مدة الحظر")
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(null to "دائم", 15 to "١٥ دقيقة", 60 to "ساعة").forEach { (value, label) ->
+                        FilterChip(selected = minutes == value, onClick = { minutes = value }, label = { Text(label) })
+                    }
+                }
+                if (minutes != null) Text("اترك صفحة الأجهزة مفتوحة لحد ما التطبيق يأكد فك الحظر.", color = Muted, fontSize = 12.sp)
             }
         },
         confirmButton = {
-            TextButton(enabled = selectedSsid != null, onClick = { selectedSsid?.let(onConfirm) }) {
+            TextButton(enabled = selectedSsid != null, onClick = { selectedSsid?.let { onConfirm(it, minutes) } }) {
                 Text("حظر")
             }
         },
@@ -309,7 +479,7 @@ private fun BlockWifiDeviceDialog(
 }
 
 @Composable
-private fun DeviceCard(device: RouterDevice, onBlock: (() -> Unit)?) {
+private fun DeviceCard(device: RouterDevice, onBlock: (() -> Unit)?, onPauseInternet: (() -> Unit)?) {
     Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -322,6 +492,7 @@ private fun DeviceCard(device: RouterDevice, onBlock: (() -> Unit)?) {
             Text("MAC: ${device.mac}", color = Muted, fontSize = 12.sp)
             Text("مصدر العنوان: ${device.addressSource} • النوع: ${device.deviceType.ifBlank { "—" }}", color = Muted, fontSize = 11.sp)
             if (onBlock != null) TextButton(onClick = onBlock) { Text("حظر من Wi-Fi") }
+            if (onPauseInternet != null) TextButton(onClick = onPauseInternet) { Text("إيقاف الإنترنت") }
         }
     }
 }

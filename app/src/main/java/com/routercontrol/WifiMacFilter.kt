@@ -22,7 +22,7 @@ internal data class WifiMacFilterPage(val filter: WifiMacFilter, val token: Stri
         private val ssidPattern = Regex("SSID-[1-9][0-9]*")
         private val ruleIdPattern = Regex("${Regex.escape(DOMAIN)}\\.[1-9][0-9]*")
         private val array = Regex("""\bvar\s+MacFilterSrc\s*=\s*new\s+Array\s*\((.*?)\)\s*;""", RegexOption.DOT_MATCHES_ALL)
-        private const val JS_STRING = """"((?:\\.|[^"\\])*)""""
+        internal const val JS_STRING = """"((?:\\.|[^"\\])*)""""
         private val rule = Regex("""new\s+stMacFilter\s*\(\s*$JS_STRING\s*,\s*$JS_STRING\s*,\s*$JS_STRING\s*,\s*$JS_STRING\s*\)""")
         private val ssidInfo = Regex("""new\s+stSsidBandInfo\s*\(\s*$JS_STRING\s*,""")
         private val wlanDomain = Regex("""InternetGatewayDevice\.LANDevice\.1\.WLANConfiguration\.([1-9][0-9]*)""")
@@ -62,11 +62,11 @@ internal data class WifiMacFilterPage(val filter: WifiMacFilter, val token: Stri
             return WifiMacFilterPage(WifiMacFilter(enabled, blacklist, networks, rules), token)
         }
 
-        private fun readFlag(script: String, name: String): Boolean =
+        internal fun readFlag(script: String, name: String): Boolean =
             Regex("""\bvar\s+$name\s*=\s*['"]([01])['"]\s*;""").find(script)
                 ?.groupValues?.get(1)?.let { it == "1" } ?: invalidPage()
 
-        private fun decodeJs(value: String): String = jsEscape.replace(value) {
+        internal fun decodeJs(value: String): String = jsEscape.replace(value) {
             val hex = it.groupValues[1].ifEmpty { it.groupValues[2] }
             if (hex.isNotEmpty()) hex.toInt(16).toChar().toString() else when (it.groupValues[3]) {
                 "n" -> "\n"

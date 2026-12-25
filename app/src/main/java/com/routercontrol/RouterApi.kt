@@ -185,7 +185,74 @@ class RouterApi(hostInput: String) {
 
     suspend fun fetchWifiMacFilter(): WifiMacFilter = readWifiMacFilterPage().filter
 
-    suspend fun blockWifiDevice(device: RouterDevice, ssid: String): WifiMacFilter {
+    suspend fun fetchInternetMacFilter(): InternetMacFilter = readInternetMacFilterPage().filter
+
+    suspend fun pauseInternet(device: RouterDevice): InternetMacFilter {
+        val mac = WifiMacFilterPage.normalizeMac(device.mac)
+            ?: throw IOException("عنوان MAC للجهاز غير صالح.")
+        val initial = readInternetMacFilterPage()
+        requireInternetBlacklist(initial.filter)
+        if (!initial.filter.enabled && initial.filter.rules.any { it.mac != mac }) {
+            throw IOException("فلترة الإنترنت متوقفة وفيها قواعد لأجهزة أخرى. راجع القواعد قبل التفعيل.")
+        }
+        val withRule = if (initial.filter.rules.any { it.mac == mac }) initial else {
+            postInternetMacFilter("add.cgi", InternetMacFilterPage.DOMAIN, initial.token, FormBody.Builder()
+                .add("x.SourceMACAddress", mac)
+                .add("x.DeviceAlias", device.name.filterNot(Char::isISOControl).take(32)))
+        }
+        requireInternetBlacklist(withRule.filter)
+        if (withRule.filter.rules.none { it.mac == mac }) throw IOException("الراوتر لم يؤكد إضافة قاعدة إيقاف الإنترنت.")
+        if (withRule.filter.enabled) return withRule.filter
+        if (withRule.filter.rules.any { it.mac != mac }) {
+            throw IOException("أُضيفت القاعدة. فلترة الإنترنت لا تزال متوقفة بسبب وجود قواعد أخرى.")
+        }
+        val enabled = postInternetMacFilter("set.cgi", "InternetGatewayDevice.X_HW_Security", withRule.token,
+            FormBody.Builder().add("x.MacFilterRight", "1").add("x.MacFilterPolicy", "0"))
+        requireInternetBlacklist(enabled.filter)
+        if (!enabled.filter.enabled || enabled.filter.rules.none { it.mac == mac }) {
+            throw IOException("إيقاف الإنترنت غير مؤكد. حدّث قواعد الإنترنت لمعرفة الحالة.")
+        }
+        return enabled.filter
+    }
+
+    suspend fun resumeInternet(rule: InternetMacRule): InternetMacFilter {
+        val current = readInternetMacFilterPage()
+        requireInternetBlacklist(current.filter)
+        val present = current.filter.rules.firstOrNull { it.id == rule.id }
+        if (present == null) {
+            if (current.filter.rules.none { it.mac == rule.mac }) return current.filter
+            throw IOException("تغيّرت قاعدة الإنترنت. حدّث القائمة قبل إزالتها.")
+        }
+        if (present.mac != rule.mac) {
+            throw IOException("تغيّرت قاعدة الإنترنت. حدّث القائمة قبل إزالتها.")
+        }
+        val updated = postInternetMacFilter("del.cgi", InternetMacFilterPage.DOMAIN, current.token,
+            FormBody.Builder().add(present.id, ""))
+        if (updated.filter.rules.any { it.mac == rule.mac }) {
+            throw IOException("الراوتر لم يؤكد إزالة قاعدة إيقاف الإنترنت.")
+        }
+        return updated.filter
+    }
+
+    private fun requireInternetBlacklist(filter: InternetMacFilter) {
+        if (!filter.blacklist) throw IOException("فلترة الإنترنت مضبوطة على قائمة السماح.")
+    }
+
+    private fun readInternetMacFilterPage(): InternetMacFilterPage =
+        InternetMacFilterPage.parse(readMacFilter(InternetMacFilterPage.PATH))
+
+    private fun postInternetMacFilter(
+        action: String, domain: String, token: String, fields: FormBody.Builder
+    ): InternetMacFilterPage = verifyFilterWrite {
+        submitMacFilter(InternetMacFilterPage.PATH, action, domain, token, fields)
+        readInternetMacFilterPage()
+    }
+
+    suspend fun blockWifiDevice(
+        device: RouterDevice,
+        ssid: String,
+        onTemporaryRule: ((WifiMacRule) -> Unit)? = null
+    ): WifiMacFilter {
         val mac = WifiMacFilterPage.normalizeMac(device.mac)
             ?: throw IOException("عنوان MAC للجهاز غير صالح للحظر.")
         val initial = readWifiMacFilterPage()
@@ -193,6 +260,9 @@ class RouterApi(hostInput: String) {
         if (ssid !in initial.filter.networks) throw IOException("شبكة Wi-Fi المختارة لم تعد متاحة.")
 
         fun matches(rule: WifiMacRule) = rule.mac == mac && rule.ssid == ssid
+        if (onTemporaryRule != null && initial.filter.rules.any(::matches)) {
+            throw IOException("توجد قاعدة حظر لهذا الجهاز بالفعل. فكّها يدويًا قبل إنشاء حظر مؤقت.")
+        }
         if (!initial.filter.enabled && initial.filter.rules.any { !matches(it) }) {
             throw IOException("الفلترة متوقفة وتوجد قواعد أخرى. راجع قواعد الراوتر قبل تفعيلها.")
         }
@@ -206,6 +276,20 @@ class RouterApi(hostInput: String) {
         }
         requireBlacklist(withRule.filter)
         if (withRule.filter.rules.none(::matches)) throw IOException("لم يؤكد الراوتر إضافة قاعدة الحظر.")
+        if (onTemporaryRule != null) {
+            val rule = withRule.filter.rules.singleOrNull(::matches)
+                ?: throw IOException("الراوتر أرجع أكثر من قاعدة للجهاز. راجع القائمة قبل فك الحظر.")
+            try {
+                onTemporaryRule(rule)
+            } catch (error: IOException) {
+                try {
+                    unblockWifiDevice(rule)
+                } catch (_: IOException) {
+                    throw IOException("تعذر حفظ موعد الفك أو إزالة القاعدة. راجع قائمة الحظر على الراوتر.", error)
+                }
+                throw error
+            }
+        }
         if (withRule.filter.enabled) return withRule.filter
         if (withRule.filter.rules.any { !matches(it) }) {
             throw IOException("تمت إضافة القاعدة، ولم يتم تفعيل الفلترة بسبب وجود قواعد أخرى.")
@@ -244,15 +328,18 @@ class RouterApi(hostInput: String) {
         if (!filter.blacklist) throw IOException("فلترة Wi-Fi مضبوطة على قائمة السماح. راجع الوضع في الراوتر.")
     }
 
-    private fun readWifiMacFilterPage(): WifiMacFilterPage {
+    private fun readWifiMacFilterPage(): WifiMacFilterPage =
+        WifiMacFilterPage.parse(readMacFilter(WifiMacFilterPage.PATH))
+
+    private fun readMacFilter(path: String): String {
         val request = Request.Builder()
-            .url("$baseUrl${WifiMacFilterPage.PATH}")
+            .url("$baseUrl$path")
             .header("Referer", "$baseUrl/index.asp")
             .header("Cache-Control", "no-cache")
             .build()
         return client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("تعذر قراءة فلترة Wi-Fi. HTTP ${response.code}")
-            WifiMacFilterPage.parse(response.body?.string().orEmpty())
+            if (!response.isSuccessful) throw IOException("تعذر قراءة قواعد الفلترة. HTTP ${response.code}")
+            response.body?.string().orEmpty()
         }
     }
 
@@ -261,26 +348,33 @@ class RouterApi(hostInput: String) {
         domain: String,
         token: String,
         fields: FormBody.Builder
-    ): WifiMacFilterPage {
-        val page = "$baseUrl${WifiMacFilterPage.PATH}"
+    ): WifiMacFilterPage = verifyFilterWrite {
+        submitMacFilter(WifiMacFilterPage.PATH, action, domain, token, fields)
+        readWifiMacFilterPage()
+    }
+
+    private fun submitMacFilter(path: String, action: String, domain: String, token: String, fields: FormBody.Builder) {
+        val page = "$baseUrl$path"
         val request = Request.Builder()
-            .url("${page.substringBeforeLast('/')}/$action?x=$domain&RequestFile=${WifiMacFilterPage.PATH.removePrefix("/")}")
+            .url("${page.substringBeforeLast('/')}/$action?x=$domain&RequestFile=${path.removePrefix("/")}")
             .header("Origin", baseUrl)
             .header("Referer", page)
             .post(fields.add("x.X_HW_Token", token).build())
             .build()
-        try {
-            client.newBuilder().retryOnConnectionFailure(false).followRedirects(false).build()
-                .newCall(request).execute().use { response ->
-                    if (!response.isSuccessful && response.code !in listOf(302, 303)) {
-                        throw IOException("HTTP ${response.code}")
-                    }
+        client.newBuilder().retryOnConnectionFailure(false).followRedirects(false).build()
+            .newCall(request).execute().use { response ->
+                if (!response.isSuccessful && response.code !in listOf(302, 303)) {
+                    throw IOException("HTTP ${response.code}")
                 }
-            return readWifiMacFilterPage()
+            }
+    }
+
+    private inline fun <T> verifyFilterWrite(request: () -> T): T =
+        try {
+            request()
         } catch (error: IOException) {
             throw IOException("تعذر تأكيد تغيير قاعدة الفلترة. حدّث القائمة قبل إعادة المحاولة.", error)
         }
-    }
 
     private fun request(url: String, method: String): Request {
         val builder = Request.Builder().url(url)
