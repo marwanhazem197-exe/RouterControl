@@ -105,7 +105,7 @@ private fun Dashboard(padding: PaddingValues, ip: String, onIp: (String) -> Unit
         }
         item {
             Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF202A34))) {
-                Text("اكتشاف الأجهزة متاح كتجربة أولية. لم يتم تفعيل الحظر أو تغيير إعدادات الراوتر.", Modifier.padding(14.dp), color = Muted, fontSize = 12.sp)
+                Text("افتح صفحة الأجهزة لإدارة قائمة حظر Wi-Fi.", Modifier.padding(14.dp), color = Muted, fontSize = 12.sp)
             }
         }
     }
@@ -131,7 +131,59 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
     var busy by remember { mutableStateOf(false) }
     var loggedIn by remember { mutableStateOf(false) }
     var api by remember { mutableStateOf<RouterApi?>(null) }
+    var filter by remember { mutableStateOf<WifiMacFilter?>(null) }
+    var filterStatus by remember { mutableStateOf("") }
+    var blockTarget by remember { mutableStateOf<RouterDevice?>(null) }
+    var unblockTarget by remember { mutableStateOf<WifiMacRule?>(null) }
     val scope = rememberCoroutineScope()
+
+    fun updateFilter(request: suspend RouterApi.() -> WifiMacFilter, result: String? = null) {
+        val client = api ?: return
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                filter = withContext(Dispatchers.IO) { client.request() }
+                filterStatus = result.orEmpty()
+                if (result != null) {
+                    try {
+                        devices = withContext(Dispatchers.IO) { client.fetchDevices() }
+                    } catch (_: java.io.IOException) {
+                        filterStatus = "$result تعذر تحديث قائمة الأجهزة المتصلة."
+                    }
+                }
+            } catch (error: java.io.IOException) {
+                filter = null
+                filterStatus = error.message ?: "تعذر قراءة حالة الفلترة."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val currentFilter = filter
+    blockTarget?.let { device ->
+        if (currentFilter != null) {
+            BlockWifiDeviceDialog(device, currentFilter, onDismiss = { blockTarget = null }) { ssid ->
+                blockTarget = null
+                updateFilter({ blockWifiDevice(device, ssid) }, "اتأكد حظر الجهاز على الشبكة المختارة.")
+            }
+        }
+    }
+    unblockTarget?.let { rule ->
+        AlertDialog(
+            onDismissRequest = { unblockTarget = null },
+            title = { Text("فك حظر الجهاز؟") },
+            text = { Text("${rule.deviceName.ifBlank { rule.mac }} · ${rule.ssid}") },
+            confirmButton = {
+                TextButton(onClick = {
+                    unblockTarget = null
+                    updateFilter({ unblockWifiDevice(rule) }, "اتأكد حذف قاعدة الحظر من الراوتر.")
+                }) { Text("فك الحظر") }
+            },
+            dismissButton = { TextButton(onClick = { unblockTarget = null }) { Text("إلغاء") } }
+        )
+    }
     Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("الأجهزة المتصلة", fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Text("الراوتر: $routerIp", color = Muted, fontSize = 12.sp)
@@ -152,6 +204,12 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
                                 loggedIn = true
                                 status = "تم جلب ${devices.size} جهاز."
                                 password = ""
+                                try {
+                                    filter = withContext(Dispatchers.IO) { client.fetchWifiMacFilter() }
+                                    filterStatus = ""
+                                } catch (error: java.io.IOException) {
+                                    filterStatus = error.message ?: "تعذر قراءة حالة الفلترة."
+                                }
                             } catch (error: Exception) {
                                 status = error.message ?: "حدث خطأ غير متوقع."
                             } finally { busy = false }
@@ -182,13 +240,76 @@ private fun DevicesScreen(padding: PaddingValues, routerIp: String) {
         Text(status, color = Muted, fontSize = 12.sp)
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Accent)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(9.dp), contentPadding = PaddingValues(bottom = 18.dp)) {
-            items(devices) { DeviceCard(it) }
+            if (loggedIn) {
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("قواعد حظر Wi-Fi", color = Accent, modifier = Modifier.weight(1f))
+                        TextButton(enabled = !busy, onClick = { updateFilter({ fetchWifiMacFilter() }) }) {
+                            Text("تحديث القواعد")
+                        }
+                    }
+                    if (filterStatus.isNotBlank()) Text(filterStatus, color = Muted, fontSize = 12.sp)
+                    if (currentFilter?.blacklist == false) {
+                        Text("الراوتر في وضع قائمة السماح. إدارة الحظر غير متاحة في هذا الوضع.", color = Muted)
+                    } else if (currentFilter?.enabled == false) {
+                        Text("فلترة Wi-Fi متوقفة.", color = Muted)
+                    }
+                }
+                items(currentFilter?.rules.orEmpty(), key = { it.id }) { rule ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(rule.deviceName.ifBlank { rule.mac })
+                            Text("${rule.mac} · ${rule.ssid}", color = Muted, fontSize = 12.sp)
+                        }
+                        TextButton(enabled = !busy && currentFilter?.blacklist == true,
+                            onClick = { unblockTarget = rule }) { Text("فك الحظر") }
+                    }
+                }
+            }
+            items(devices) { device ->
+                val canBlock = currentFilter?.blacklist == true && !busy && device.ip != routerIp &&
+                    WifiMacFilterPage.normalizeMac(device.mac) != null
+                DeviceCard(device, if (canBlock) ({ blockTarget = device }) else null)
+            }
         }
     }
 }
 
 @Composable
-private fun DeviceCard(device: RouterDevice) {
+private fun BlockWifiDeviceDialog(
+    device: RouterDevice,
+    filter: WifiMacFilter,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var selectedSsid by remember(device.mac) { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("حظر ${device.displayName} من Wi-Fi؟") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(device.mac)
+                Text("اختار شبكة الجهاز. اتأكد إن الجهاز المختار مش جهاز إدارة الراوتر.")
+                if (!filter.enabled) Text("الحظر ممكن يفعّل قائمة حظر Wi-Fi على الراوتر.")
+                for (ssid in filter.networks) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = selectedSsid == ssid, onClick = { selectedSsid = ssid })
+                        Text(ssid)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = selectedSsid != null, onClick = { selectedSsid?.let(onConfirm) }) {
+                Text("حظر")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("إلغاء") } }
+    )
+}
+
+@Composable
+private fun DeviceCard(device: RouterDevice, onBlock: (() -> Unit)?) {
     Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -200,6 +321,7 @@ private fun DeviceCard(device: RouterDevice) {
             Text("IP: ${device.ip}", color = Muted, fontSize = 12.sp)
             Text("MAC: ${device.mac}", color = Muted, fontSize = 12.sp)
             Text("مصدر العنوان: ${device.addressSource} • النوع: ${device.deviceType.ifBlank { "—" }}", color = Muted, fontSize = 11.sp)
+            if (onBlock != null) TextButton(onClick = onBlock) { Text("حظر من Wi-Fi") }
         }
     }
 }
